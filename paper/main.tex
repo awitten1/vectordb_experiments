@@ -1,0 +1,799 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{makecell}
+\usepackage{cite}
+\usepackage{url}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+
+\newtheorem{definition}{Definition}
+
+% Red marker for unfinished text; remove or redefine as empty before submitting.
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+
+% Includes figures/<name>.pdf or figures/<name>.png if present, otherwise a
+% framed placeholder, so the paper builds before the figures exist.
+\newcommand{\figureorplaceholder}[2]{%
+  \IfFileExists{figures/#1.pdf}{\includegraphics[width=\columnwidth]{figures/#1.pdf}}{%
+  \IfFileExists{figures/#1.png}{\includegraphics[width=\columnwidth]{figures/#1.png}}{%
+    \fbox{\parbox[c][0.5\columnwidth][c]{0.95\columnwidth}{\centering
+      Placeholder: put \texttt{figures/#1.pdf} or \texttt{.png} here.\\[0.5ex] #2}}}}}
+
+\begin{document}
+
+\title{Closing the Gap Between In-Memory Vector Search and Database Vector Search}
+
+\author{\IEEEauthorblockN{Andrew Witten}}
+
+\maketitle
+
+\begin{abstract}
+Over the past few years, there have been significant algorithmic improvements
+in graph-based Approximate Nearest Neighbor Search (ANNS). These improvements
+have primarily appeared in in-memory libraries, not in database systems. Even
+when the data fits in memory, PostgreSQL with pgvector's HNSW index achieves
+roughly 10$\times$ lower throughput than the state-of-the-art library Ginger
+at the same recall on a Hacker News dataset~\cite{clickhouse-hn}. An end-to-end
+comparison cannot easily explain this difference: the two systems build
+different graphs and execute searches differently. We separate these effects
+with \emph{graph transfer}, which exports Ginger's graph and loads it into
+PostgreSQL as a pgvector HNSW index. Both systems then search the same graph
+and reach identical recall, so any remaining difference in throughput is due
+to the system alone. Holding the graph fixed, we then replace PostgreSQL's
+buffer pool with that of pgvectorfast, an extension with a higher-performance
+buffer manager, to measure the cost of buffer management, and we profile the
+overhead that remains.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Nearest Neighbor Search (NNS) over high-dimensional embeddings has become a
+core database workload. Over the past several years, graph-based indexes such
+as HNSW~\cite{hnsw}, PiPNN~\cite{pipnn} and Ginger~\cite{ginger} have made
+significant improvements in the tradeoff between recall and throughput. These
+improvements have primarily been realized in in-memory libraries.
+
+However, users often want vector search in a database which already stores the
+rest of their data and supports other query processing features such as
+full-text search (FTS), joins and aggregations in a familiar query language
+such as SQL. The most commonly used vector extension in a general-purpose DBMS
+is pgvector, which adds vector types and two index types, HNSW and IVFFlat, to
+PostgreSQL.
+
+Unfortunately, pgvector provides bad performance compared to in-memory
+libraries, even when the dataset fits in memory. On the Hacker News dataset,
+which contains 28 million vectors of dimension 384, pgvector has 10$\times$
+worse performance than Ginger, a state-of-the-art in-memory library. That
+comparison does not say where the gap comes from, because the two systems
+differ in many ways. They build different graphs; pgvector builds HNSW, while
+Ginger builds PiPNN~\cite{pipnn}. They store vectors differently: pgvector
+keeps full-precision floats, while Ginger compresses them with Nested
+TurboQuant (NTQ). They reach their data differently: every neighbor pgvector
+visits goes through PostgreSQL's buffer manager, while Ginger follows virtual
+memory pointers. Finally, every pgvector query crosses a client connection and
+the SQL executor. Any one of these could account for most of the gap.
+
+In this paper we aim to diagnose, and partly address, why pgvector performs so
+much worse than Ginger. Prior work has measured this gap but has not taken it
+apart this way. Zhang et al.~\cite{vecdb-limitations} compared a PostgreSQL
+extension with Faiss and traced the difference to seven implementation issues,
+buffer-manager overhead among them. This work concluded that there is no
+fundamental limitation. PostgreSQL-V~\cite{pgvector-decoupled} moves the index
+out of PostgreSQL's pages so that in-memory libraries read it directly, and
+reports 2.9--3.5$\times$ over pgvector's HNSW on 10 million vectors. We instead
+keep the index in PostgreSQL pages behind a buffer manager, which lets it
+exceed memory, utilize the WAL for recovery and durability, and use
+PostgreSQL's standard replication. Additionally, we use a recent array
+translation approach~\cite{calico} to minimize buffer management overhead.
+
+We separate the causes with \emph{graph transfer}. We export the PiPNN graph
+that Ginger builds and load it into PostgreSQL as a single-layer pgvector HNSW
+index. Unmodified pgvector searches it and returns the same recall at every
+beam size as Ginger on the same graph. We then change one factor at a time:
+the graph (HNSW or PiPNN), the buffer manager (PostgreSQL's hash-table
+translation or pgvectorfast's array translation, after Calico~\cite{calico}),
+and the vector representation (floats or 4-bit NTQ codes with a 12-bit
+rerank).
+
+By combining techniques for optimizing buffer pool management in a disk-based
+DBMS with the Nested TurboQuant optimization from Ginger, we show that vector
+search performance in a DBMS can approach that of an optimized in-memory
+library.
+
+This paper makes the following contributions:
+\begin{enumerate}
+  \item An analysis of pgvector's performance.
+  \item A pgvector modification for importing a graph built by Ginger/PiPNN.
+  \item An implementation of Nested TurboQuant in PostgreSQL.
+\end{enumerate}
+
+The rest of this paper proceeds as follows: Section~\ref{sec:background} will
+discuss necessary background on vector search and buffer management,
+Section~\ref{sec:analysis} will include a performance analysis of pgvector
+under different configurations, \todo{finish this sentence}.
+
+\begin{figure}[t]
+  \centering
+  \figureorplaceholder{fig1}{First figure in the Google Doc (end of Introduction).}
+  \caption{\todo{caption}}
+  \label{fig:gap}
+\end{figure}
+
+\section{Background}
+\label{sec:background}
+
+\subsection{ANN Preliminaries}
+
+Let $X \subseteq \mathbb{R}^d$ be a collection of $n$ vectors (points) in $d$
+dimensions.
+
+\begin{definition}[$k$-nearest neighbor search]
+\label{def:knn}
+Given a query point $q \in \mathbb{R}^d$, the $k$-nearest neighbor search over
+$X$ produces the set $K \subseteq X$ with $|K| = k$ such that
+\[
+  \max_{p \in K} \lVert q - p \rVert \;\le\; \min_{p \in X \setminus K} \lVert q - p \rVert .
+\]
+\end{definition}
+
+\begin{definition}[$k$@$k'$ recall]
+Let $K$ be the set of $k$ nearest neighbors of $q$ in $X$ as defined in
+Definition~\ref{def:knn}. Then, given $K' \subseteq X$ of size $k'$, the
+$k$@$k'$ recall of $K'$ is $\dfrac{|K \cap K'|}{|K|}$.
+\end{definition}
+
+\subsection{Graph Indexing for Vector Search}
+
+Given a set of vectors in $\mathbb{R}^d$, graph-based techniques for vector
+indexing build a \emph{navigation graph} which identifies each vector in the
+dataset with a node of the graph. The goal is to build the graph so that the
+nearest neighbors of a query vector can be found with a greedy beam search.
+
+The idea of the beam search is to maintain a set of points $B$ of bounded size
+$L$ containing the $L$ closest points seen so far to the query vector. At each
+step of the search the algorithm chooses the closest vector in the beam to the
+query vector that has not yet been visited. That vector's neighbors are added
+to the beam. If the size of the beam now exceeds $L$, then only the $L$
+closest vectors are kept. This can be implemented with a heap.
+
+\subsection{Nested TurboQuant}
+
+Ginger~\cite{ginger} introduces a new quantization technique called Nested
+TurboQuant (NTQ). The idea of NTQ is to compress the stored vectors using a
+4-bit TurboQuant~\cite{turboquant} and further quantize each vector by
+extending the 4-bit TurboQuant by an additional $k$ bits per dimension. This is
+done by splitting each interval of the codebook per dimension into $2^k$ finer
+sub-intervals. Then, we navigate the index using the coarse 4-bit quantization
+and then re-rank using the finer quantization. This has a few benefits. First,
+it saves memory because it compresses the vectors to 12 bits per dimension.
+Second, it saves memory bandwidth because when searching the graph index the
+size of the vectors scanned is much smaller.
+
+\subsection{Buffer Management Background}
+
+In the traditional architecture of a disk-based database, a buffer pool holds
+in-memory copies of data pages used by the working set. This enables
+disk-based database systems to manage working sets exceeding the size of
+memory. Unfortunately, when the working set is less than the size of memory,
+the extra level of indirection that the buffer manager imposes is a
+significant overhead. One study~\cite{lookingglass} observed that overhead
+from the buffer manager consumed about 30\% of all CPU cycles.
+
+The job of the buffer manager in a DBMS is to map page identifiers (PIDs) into
+a virtual memory pointer to the cached page. This translation sits on the
+critical path of every page access and therefore must be efficient. This is
+typically done with a hash table that maps PIDs to pointers. When a given page
+is required for query processing it is first looked up in the hash table. On a
+miss, the page is read from disk and inserted into the hash table. The issue
+with this is that even cache hits have to pay the hash table lookup cost.
+
+This is particularly an issue for graph-based vector search. In a beam search
+on a graph, expanding a node of the graph will trigger dozens of subsequent
+page accesses (one for each of that vector's neighbors); each node will most
+likely be placed on a different page. This triggers a large number of page accesses.
+A buffer management implementation
+should allow for a high degree of memory-level parallelism, so that the
+processor can issue those load requests in parallel.
+
+There are various techniques for reducing buffer management overhead,
+including pointer swizzling~\cite{graefe-swizzling}, OS-assisted page
+translation using virtual memory (vmcache)~\cite{vmcache}, predictive
+translation~\cite{predictive-translation}, and array
+translation~\cite{calico}. In this paper, we build on top of a recent system
+named Calico~\cite{calico} which uses array translation. The idea of array
+translation is to index directly into an array containing the page frame for a
+given PID. The main challenge in array translation is that allocating an array
+with an entry for every PID can consume large amounts of memory. Calico deals
+with that by using demand-allocated virtual memory. This allows for physical
+memory proportional to the number of pages in the buffer pool to be allocated.
+
+\section{Experimental Setup}
+\label{sec:setup}
+\todo{hardware, dataset and deduplication, query selection, protocol, matched
+recall}
+
+All experiments in this paper are run on a 2 socket Intel Xeon Silver with 10 cores and 20 hardware threads on each socket, totaling 20 cores and 40 hardware threads.  The machine has 192 GB of DDR4 RAM split aross two NUMA nodes.
+Each core is fixed at 2.2 GHz.
+
+PostgreSQL is configured to use huge pages for its buffer pool in all experiments.
+Additionally, unless otherwise mentioned, recall is 10@10 recall.
+
+Also unless otherwise mentioned, experiments use the Hacker News dataset~\cite{clickhouse-hn}
+which contains 28 million vectors of dimension 384.
+
+
+\section{Analysis of ANN Indexes in PostgreSQL}
+\label{sec:analysis}
+
+The main example of a relational DBMS supporting ANN indexes is PostgreSQL
+with its pgvector extension. Pgvector adds new vector datatypes and indexes to
+PostgreSQL. In particular, it adds an HNSW index.
+
+There are many advantages in supporting efficient vector search in a
+relational system. It allows users to take advantage of the familiar query
+language SQL. It also allows users to apply predicates on other attributes of
+their data and perform joins and aggregations. Therefore, it is understandable
+to want to efficiently support vector search in a relational database.
+
+Unfortunately, pgvector is not a very efficient implementation of vector
+search. This can be seen in Figure~\ref{fig:gap}. Pgvector achieves
+${\sim}10\times$ lower throughput than Ginger~\cite{ginger} at the same recall.
+
+There are a few factors limiting the throughput of ANN in pgvector. The first
+is that pgvector adopts the same buffer management system that PostgreSQL
+does.  This is visible in the flamegraph in Figure~\ref{fig:flame}
+and in the bar chart in Figure~\ref{fig:bar}.  37\% of all cpu cycles in pgvector are
+spent in buffer management overhead, resolving PIDs to in memory pointers.  In the flamegraph,
+this is the ReadBufferExtended function call.
+
+To address this issue, we use pgvectorfast \todo{add footnote linking to github} which uses
+the Calico buffer management system \cite{calico}.  Calico replaces PostgreSQL's hash table based
+buffer management with array translation.  In array translation, a PID is used to index
+directly into an array containing the page frame pointer corresponding with that page.  This
+eliminates almost all overhead related to buffer management.
+
+After removing the buffer management overhead with Calico, pgvectorfast becomes memory bandwidth bound.
+Each query reads the vector of every neighbor it scores, 1,536 bytes at 384
+dimensions, and with 40 threads searching at once the memory system cannot
+supply them fast enough. NTQ shows this. It replaces each float vector with a
+4-bit code, so a query reads about a quarter as much memory (1.9~MB instead of
+7.5~MB at an \texttt{ef\_search} of 80). At a recall of 0.95, this makes
+pgvectorfast 1.4$\times$ faster with one client but 2.8$\times$ faster at full
+load. If NTQ helped only by making distances cheaper to compute, the speedup
+would be about the same at both loads; instead it doubles at full load, where
+the threads compete for memory bandwidth.
+% Sources: speedups at recall 0.95 from the g5b sweeps (g5b-tq4-nolock-rr100 vs
+% g5b-pvf-pipnn-nolock, c220g5, 1 and 90 clients); MB per query from
+% bench/profiles/hn-g5b-prof/summary.md (tq4off-c90-ef80, pvf-c90-ef80).
+
+\begin{figure}[t]
+  \centering
+  \figureorplaceholder{fig2}{Second figure in the Google Doc (end of Section~III).}
+  \caption{\todo{caption}}
+  \label{fig:flame}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \figureorplaceholder{fig3}{Third figure in the Google Doc (end of Section~III).}
+  \caption{\todo{caption}}
+  \label{fig:bar}
+\end{figure}
+
+
+\section{Graph Transfer and NTQ in PostgreSQL}
+\label{sec:design}
+
+This section describes the three components we use to separate the effects of
+the graph, the buffer manager and the vector representation: a method for
+loading an externally built graph into a pgvector index
+(Section~\ref{sec:transfer}), the search loop of pgvectorfast
+(Section~\ref{sec:fastsearch}), and an index format for Nested TurboQuant
+(Section~\ref{sec:ntqindex}). The first and third are our modifications to
+pgvectorfast; they keep pgvector's on-disk format for everything except the
+stored vector.
+
+\subsection{Graph Transfer}
+\label{sec:transfer}
+
+Graph transfer has two steps. The first exports a graph built by Ginger to a
+file. The second builds a pgvector HNSW index whose graph is the one in that
+file.
+
+\textbf{Export.} A standalone tool reads the rows that \texttt{CREATE INDEX}
+will index: every row whose vector is not null, together with its heap tuple
+identifier (TID), read in a single snapshot. It builds a PiPNN graph over
+these vectors with Ginger's own graph builder and its recommended
+configuration (maximum degree 64, two passes). Ginger's node reordering and
+graph compression are disabled, since they change only how Ginger stores the
+graph. The tool writes the entry point that Ginger uses for search, the heap
+TID of every node, and every node's list of neighbors.
+
+\textbf{Import.} A new setting, \texttt{hnsw.build\_graph\_file}, makes
+\texttt{CREATE INDEX} take its graph from the file instead of building it by
+HNSW insertion. The index is created with \texttt{m = 32}, so that each
+element's layer-0 neighbor list has $2m = 64$ slots, the maximum degree of the
+PiPNN graph. Every element is placed on layer~0, so the index has a single
+layer. The import runs in three steps:
+\begin{enumerate}
+  \item A scan of the table writes each row's element tuple, and a placeholder
+    for its neighbor tuple, in the same page layout that pgvector's own build
+    produces, and records where each tuple was written.
+  \item Graph nodes are matched to table rows by heap TID.
+  \item The neighbor lists are read from the file in order, and each
+    placeholder is overwritten with the index TIDs of that element's
+    neighbors.
+\end{enumerate}
+The index's entry point is set to Ginger's entry point. The import is serial,
+holds about 42 bytes of memory per row, and fails if the table and the file do
+not contain the same rows. The finished index is written to the write-ahead
+log as full pages, as pgvector's own build does.
+
+The result is an ordinary pgvector HNSW index. Unmodified pgvector can search
+it: the search starts at the entry point, finds no upper layers, and runs its
+beam search on layer~0. Two checks confirm that the transferred graph is
+searched as Ginger searches it. First, stock pgvector and pgvectorfast return
+the same recall at every \texttt{ef\_search} on the imported index. Second,
+Ginger's float search on the same graph file returns the same recall as
+pgvectorfast at every search width, and the two expand the same number of
+nodes and compute the same number of distances, within 0.3\%.
+
+On the Hacker News dataset, the PiPNN graph has a mean degree of 39.4 and a
+maximum degree of 64. All but 10 of the 27.4 million nodes are reachable from
+the entry point, all within 11 hops. The imported index occupies 56.2~GB, the
+same as an HNSW index built by pgvector with $m = 16$, because both store four
+elements per 8~KB page. Building the graph with Ginger and importing it took
+about 26 minutes, against 68 minutes for pgvector's HNSW build with $m = 16$
+and an \texttt{ef\_construction} of 64.
+\todo{build times and graph statistics were measured on the c220g2 nodes;
+remeasure on c220g5 or say so}
+
+% Sources: bench/FINDINGS-hackernews.md, "Is it the graph?" (build times:
+% export 152 s, 4-bit quantization 28 s, PiPNN 999 s, import 365 s; HNSW m=16
+% 4,105 s; graph statistics; Ginger float search on the same graph);
+% recall gates at tolerance 0 (recall_gate.py) between stock pgvector and
+% pgvectorfast on the imported index.
+
+\subsection{Search in pgvectorfast}
+\label{sec:fastsearch}
+
+pgvectorfast keeps pgvector's search algorithm and index format, and changes
+how the search reaches index pages. In stock pgvector, each neighbor that the
+search scores costs a lookup in PostgreSQL's shared buffer mapping table,
+under a lock on one of its partitions, followed by pinning the buffer,
+locking the page's contents, and later releasing both. pgvectorfast replaces the buffer pool with Calico's,
+which maps each page to its frame through an array indexed by page number.
+
+The search loop uses this in three ways. When it expands a node, it collects
+the pages of all unvisited neighbors and looks up their array entries in one
+batch. It then issues software prefetches for each neighbor's line pointer
+and for the cache lines of its element tuple, so that the memory accesses for
+all neighbors of a node are in flight at the same time. Finally, it reads each
+tuple without pinning the page: it records the version stored in the page's
+array entry before the read and checks it afterwards, and takes a slower path
+if the page was replaced in between. In the common case, a search therefore
+makes no writes to shared memory for the pages it reads.
+
+\subsection{Nested TurboQuant Indexes}
+\label{sec:ntqindex}
+
+We add an index option, \texttt{quantizer = 'tq4'}, which stores each vector
+as Nested TurboQuant codes instead of floats, and a rerank option,
+\texttt{rerank = 'ntq12'}, which keeps 8 additional bits per coordinate for
+reranking. The encoder is a port of Ginger's. It flips the sign of each
+coordinate with a fixed random pattern, divides the vector by its norm, and
+applies a fixed random rotation. It then codes each rotated coordinate with
+4~bits, a sign and one of 8 magnitude buckets of a fixed codebook, and with
+8 further bits that select one of 256 sub-centroids within that bucket. It
+also stores the vector's squared norm and two scale factors, one for the
+4-bit codes and one for the 12-bit codes. A test tool checks that the codes
+match Ginger's.
+
+\begin{table}[t]
+  \caption{Tuple and index sizes, 384 dimensions}
+  \label{tab:layout}
+  \centering
+  \small
+  \begin{tabular}{@{}lrr@{}}
+    \hline
+    & Floats & NTQ \\
+    \hline
+    Element tuple (bytes)          & 1,616 & 288 \\
+    \quad of which the vector      & 1,544 & 216 \\
+    Neighbor tuple (bytes)         & 392   & 392 \\
+    Rerank tuple (bytes)           & --    & 392 \\
+    Index size (GB)                & 56.2  & 31.7 \\
+    \hline
+  \end{tabular}
+\end{table}
+
+Table~\ref{tab:layout} shows the resulting layout. The element tuple keeps
+pgvector's 72-byte header, which holds up to ten heap TIDs, and replaces the
+float vector with the 4-bit codes (192 bytes at 384 dimensions), the squared
+norm, the 4-bit scale factor, and the TID of the element's rerank tuple. The
+8-bit extensions are stored in rerank tuples on separate pages, so a search
+reads them only for the candidates it reranks. Neighbor tuples are unchanged.
+The element tuple shrinks from 1,616 to 288 bytes, and the index from 56.2 to
+31.7~GB.
+
+A search encodes the query once: it applies the same rotation and quantizes
+the result to 8-bit integers. During the beam search, each neighbor is scored
+with its 4-bit codes, as an integer dot product between the quantized query
+and the codebook values of the codes, scaled by the stored factors. When the
+beam search ends, the candidates are rescored with the 12-bit codes against
+the unquantized rotated query, and returned in that order.
+
+Two changes reduce the cost of this rerank. First, a setting,
+\texttt{hnsw.rerank\_limit}, limits it to the $N$ candidates closest by
+4-bit distance; the remaining candidates follow in 4-bit order. We use
+$N = 100$, ten times the number of results. At every \texttt{ef\_search} we
+measured, recall@10 with this limit equals recall without it to four decimal
+places. Second, we wrote AVX2 and AVX-512 versions of the 12-bit distance,
+which look up each coordinate's sub-centroid in the 8~KB codebook, apply its
+sign, and accumulate the product with the query using fused multiply-add
+instructions. They compute a 384-dimensional distance in 743~ns and 401~ns,
+against 3,437~ns for the scalar version. A test compares each version with
+the scalar one.
+
+The 4-bit codes cost little recall. On the PiPNN graph, recall@10 with NTQ is
+within 0.004 of recall with floats at every \texttt{ef\_search} from 40 to
+1000.
+
+% Sources: pgvectorfast_ntq b2fabd1 (src/hnsw.h: HnswTqElementValue,
+% HnswRerankTupleData; src/hnswtq.h: the codec); index sizes: index_bytes in
+% the result files (float) and FINDINGS "pgvectorfast + PiPNN + tq4" (31.7 GB);
+% rerank limit: FINDINGS "Rerank capped at 10 x k"; kernel timings: FINDINGS
+% "A vector kernel for the 4+8 bit rerank" (warm, one core, c220g5); recall:
+% g5b-tq4-nolock-rr100 against g5b-pvf-pipnn-nolock (c220g5).
+
+\section{Evaluation}
+\label{sec:eval}
+
+We measure throughput against recall for six configurations. Each differs from
+the previous one in a single factor:
+\begin{itemize}
+  \item \textbf{pgvector, HNSW}: stock pgvector 0.8.7 on an HNSW index that it
+    builds itself, with $m = 32$ and an \texttt{ef\_construction} of 64. With
+    $m = 32$, layer~0 has the same maximum degree as the PiPNN graph, 64.
+  \item \textbf{pgvector, PiPNN}: stock pgvector on the transferred PiPNN
+    graph.
+  \item \textbf{pgvectorfast, PiPNN}: pgvectorfast on the same index.
+  \item \textbf{pgvectorfast, PiPNN, NTQ}: pgvectorfast on an NTQ index of the
+    same graph, with the rerank limited to 100 candidates.
+  \item \textbf{pgvectorfast, PiPNN, NTQ, lock}: the same, with pgvector's
+    per-search lock (Section~\ref{sec:lock}). All other pgvectorfast
+    configurations run without it.
+  \item \textbf{Ginger}: Ginger's recommended configuration. Ginger runs inside
+    the benchmark process, so its queries cross no network and no SQL layer.
+\end{itemize}
+
+Each configuration runs at eight search widths, from 10 to 1000
+(\texttt{ef\_search} for PostgreSQL, the beam width for Ginger), for 60
+seconds each, over the same 1,000 queries. We run each at two loads. With
+\emph{one client}, a single connection sends queries over the 10~GbE network,
+and Ginger uses one thread. At \emph{full load}, 90 clients send queries to the
+40-thread server, and Ginger uses 40 threads. We compare configurations at
+equal recall, interpolating throughput between neighboring search widths.
+Figure~\ref{fig:fullload} shows throughput against recall at full load, and
+Table~\ref{tab:qps} gives throughput at three levels of recall.
+
+The measurements of pgvector on the HNSW graph and of Ginger were taken on a
+second pair of identical machines, and those of pgvector on the HNSW graph at
+60 clients rather than 90, which kept the server 97--100\% busy. Stock
+pgvector on the transferred graph, measured on both pairs, differed by less
+than 1.5\% at every search width.
+
+\begin{figure}[t]
+  \centering
+  \figureorplaceholder{fig4}{QPS against recall@10 at full load.}
+  \caption{Throughput against recall@10 at full load: 90 clients for the
+    PostgreSQL configurations, 40 threads for Ginger.}
+  \label{fig:fullload}
+\end{figure}
+
+% Sources: QPS interpolated in log QPS against recall from the sweeps:
+% g5hp-pgvector-hnsw, g5hp-ginger (earlier c220g5 pair, 2026-11-25);
+% g5b-pgv-pipnn, g5b-pvf-pipnn-nolock, g5b-tq4-nolock-rr100, g5b-tq4-lock-rr100
+% (2026-11-28). pgvector on HNSW at full load: 60 clients.
+\begin{table}[t]
+  \caption{Queries per second at equal recall@10}
+  \label{tab:qps}
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabular}{@{}lrrrrrr@{}}
+    \hline
+    & \multicolumn{3}{c}{One client} & \multicolumn{3}{c}{Full load} \\
+    Recall & 0.90 & 0.95 & 0.99 & 0.90 & 0.95 & 0.99 \\
+    \hline
+    pgvector, HNSW         & 337   & 158   & 28  & 7,859  & 3,528  & 568    \\
+    pgvector, PiPNN        & 390   & 250   & 93  & 9,641  & 6,077  & 2,122  \\
+    pgvectorfast, PiPNN    & 1,373 & 962   & 395 & 14,304 & 9,207  & 3,377  \\
+    \quad + NTQ            & 1,828 & 1,358 & 626 & 39,564 & 25,941 & 9,813  \\
+    \quad + NTQ, lock      & 1,839 & 1,342 & 619 & 34,043 & 23,599 & 9,495  \\
+    Ginger                 & 2,512 & 1,555 & 593 & 71,578 & 43,973 & 15,768 \\
+    \hline
+  \end{tabular}
+\end{table}
+
+\subsection{Decomposing the Gap}
+\label{sec:decomp}
+
+At a recall of 0.95, Ginger is 9.8 times faster than stock pgvector on its own
+HNSW graph with one client, and 12.5 times faster at full load. We remove the
+differences one at a time.
+
+\textbf{The graph.} Replacing the HNSW graph with the transferred PiPNN graph
+makes stock pgvector 1.6 times faster with one client and 1.7 times faster at
+full load. Both graphs have a maximum degree of 64 at layer~0, so the
+difference comes from how the graph is built, not from its degree. The gain
+grows with recall. At a recall of 0.99 it is 3.3 times with one client and
+3.7 times at full load, because the HNSW graph needs a search width close to
+1000 to reach that recall.
+
+\textbf{The buffer manager.} On the same index, pgvectorfast is 3.9 times
+faster than stock pgvector with one client, but only 1.5 times faster at full
+load. As Section~\ref{sec:analysis} shows, pgvectorfast with float vectors is
+limited by memory bandwidth at full load, and a faster buffer manager does not
+reduce the amount of memory a query reads. Stock pgvector always takes the
+per-search lock, but at this recall its backends wait for the lock in only
+about 1\% of samples, so this does not affect the comparison.
+
+\textbf{The vector representation.} NTQ makes pgvectorfast 1.4 times faster
+with one client and 2.8 times faster at full load, for the reasons given in
+Section~\ref{sec:analysis}.
+
+Together, the three changes make PostgreSQL 8.6 times faster with one client
+and 7.4 times faster at full load. Ginger's lead falls from 9.8 to 1.14 times
+with one client, and from 12.5 to 1.7 times at full load. At a recall of 0.99
+with one client, PostgreSQL is slightly faster than Ginger: 626 queries per
+second against 593.
+
+\subsection{The Remaining Gap at Full Load}
+\label{sec:remaining}
+
+To find where the remaining difference at full load comes from, we profiled
+the NTQ configuration at an \texttt{ef\_search} of 80. Its recall there,
+0.9635, equals Ginger's at a beam width of 80, 0.9636, so the two do the same
+amount of search work. PostgreSQL serves 22,510 queries per second and Ginger
+37,021. Table~\ref{tab:cpu} divides the server's CPU time per query by
+activity, using sampled call stacks. Ginger's 40 threads spend 1,080~$\mu$s of
+CPU time per query. Both figures count time per hardware thread, with two
+threads sharing each core.
+
+% Source: bench/profiles/hn-g5b-prof/summary.md, tq4off-c90-ef80 (backend CPU
+% time per query by category). Ginger: 40 threads / 37,021 QPS at beam 80
+% (g5hp-ginger).
+\begin{table}[t]
+  \caption{CPU time per query at full load, recall 0.96}
+  \label{tab:cpu}
+  \centering
+  \small
+  \begin{tabular}{@{}lr@{}}
+    \hline
+    & $\mu$s per query \\
+    \hline
+    \multicolumn{2}{@{}l}{\textit{PostgreSQL, pgvectorfast with NTQ}} \\
+    \quad Search loop, including memory stalls & 1,071 \\
+    \quad 4-bit distances                      & 352   \\
+    \quad 12-bit rerank                        & 103   \\
+    \quad Buffer access                        & 20    \\
+    \quad Statement processing                 & 108   \\
+    \quad Kernel network stack                 & 78    \\
+    \quad Other                                & 46    \\
+    \quad Total                                & 1,777 \\
+    \hline
+    \textit{Ginger}, total                     & 1,080 \\
+    \hline
+  \end{tabular}
+\end{table}
+
+Statement processing and the kernel's network stack, which Ginger does not
+have, take 186~$\mu$s per query, about a quarter of the 697~$\mu$s difference.
+Most of the rest is in the search itself, which takes 1,546~$\mu$s in
+PostgreSQL against 1,080~$\mu$s for all of a Ginger query.
+
+One cause is the amount of memory the search reads. For each distance it
+computes, PostgreSQL reads 651 bytes from main memory, against about 210 bytes
+for Ginger, measured in a separate run at a beam width of 64. Ginger stores
+the 4-bit codes of each vector, 192 bytes, in one contiguous row. For each
+neighbor, PostgreSQL reads a 288-byte element tuple, whose first 72 bytes
+hold heap TIDs that only the final results need, the page's line pointer,
+and Calico's translation entry for the page.
+\todo{measure Ginger's DRAM reads per query at a beam width of 80 on the same
+pair}
+
+With one client, the difference is small. At the same search width,
+PostgreSQL serves 1,215 queries per second and Ginger 1,311.
+
+% Sources: PostgreSQL bytes per distance = 1.92 MB per query
+% (tq4off-c90-ef80, DRAM reads) / 2,951 distances per query (uprobe counts,
+% bench/profiles/hn-pipnn); Ginger = 525 KB per query / 2,492 distances at beam
+% 64, 40 threads (FINDINGS "The remaining gap on c220g5").
+
+\subsection{The Per-Search Lock}
+\label{sec:lock}
+
+pgvector takes a shared page lock on the index while a search runs, so that
+VACUUM can wait for searches in progress before it marks tuples as deleted.
+Shared locks do not conflict with each other, but PostgreSQL cannot take page
+locks through its fast path, so every acquisition and every release goes
+through the same partition of the shared lock table, under an exclusive
+lightweight lock. To measure the cost, we added a setting,
+\texttt{hnsw.scan\_lock}, that skips this lock. It is not safe to use while
+VACUUM runs (Section~\ref{sec:discussion}).
+
+With one client, the lock changes throughput by about 1\% or less. At full load it
+reduces the throughput of the NTQ configuration by 14\% at a recall of 0.90
+and by 9\% at 0.95. The cost is largest for short searches. At an
+\texttt{ef\_search} of 10, throughput falls by 27\%, only 27 of the server's
+40 hardware threads are busy, and half of the sampled backends are waiting
+for the lock manager. At an \texttt{ef\_search} of 320 or more, the difference
+is about 3\% or less.
+
+% Sources: g5b-tq4-lock-rr100 against g5b-tq4-nolock-rr100; busy threads and
+% waits from hn-g5b-prof (tq4on-c90-ef10).
+
+\section{Discussion and Limitations}
+\label{sec:discussion}
+\todo{the per-scan page lock and VACUUM; inserts after a graph import; one
+dataset; the cheap HNSW build (ef\_construction = 64)}
+
+\section{Future Work}
+\label{sec:future}
+
+\subsection{Indexes Larger Than Memory}
+
+All of our measurements keep the table and the index entirely in PostgreSQL's
+buffer pool. This is the setting in which an in-memory library such as Ginger
+can be compared directly, but it is not the setting a buffer manager is
+designed for. A buffer manager exists so that a database can work with data
+larger than memory. Ginger cannot run when its index does not fit in memory;
+PostgreSQL can, by reading index pages from storage as the search needs them.
+
+Several questions follow. First, how quickly throughput falls as the buffer
+pool shrinks relative to the index. Each node expansion reads about 39
+distinct index pages, so every buffer miss is a random read from storage, and
+a search touches many pages. Second, whether NTQ helps more in this setting.
+The NTQ index is 31.7~GB against 56.2~GB for floats, so a buffer pool of a
+given size holds a larger fraction of it. Third, whether array translation
+keeps its advantage when the cost of a search is dominated by reads from
+storage rather than by translation.
+
+Answering these requires care in the measurement. The buffer pool must be the
+only cache, which requires direct I/O, so that the operating system's page
+cache does not hold the pages the buffer pool has evicted. The query workload
+must also be much larger than our 1,000 test queries, which together touch
+only a small part of the index and would fit in a small buffer pool. We plan
+to measure each configuration with buffer pools of one half, one quarter and
+one eighth of the index, using a large pool of load queries and computing
+recall separately on the test queries.
+
+\subsection{Graph Reordering}
+
+Ginger renumbers the nodes of its graph by recursive partitioning, so that
+neighboring nodes are stored close together in memory. In an ablation of
+Ginger's configuration, this reordering made Ginger 1.08 to 1.15 times
+faster. Our graph import places index elements in the order in which it reads
+the table, which is unrelated to the graph, and we disabled reordering when
+exporting the graph.
+
+Our preliminary measurements suggest that reordering helps PostgreSQL less
+than it helps Ginger. We simulated searches on the 8~KB float index, which
+holds four elements per page. With Ginger's order, the number of distinct
+pages read per node expansion fell by only 1.7\%, from 39.4 to 38.7. A node's
+neighbors are chosen to lie in different directions from it, and reordering
+places them near the node but rarely on the same page. Reordering did reduce
+the number of distinct 2~MB regions read per expansion by 34\%, which could
+reduce misses in the processor's address translation cache (TLB). In a second experiment,
+we used an NTQ index on 32~KB pages, which hold about 46 elements each, and
+loaded the table in the graph's order so that the import followed it. This
+increased throughput at full load by 6--10\%. The graph was rebuilt for this
+experiment, however, so part of the gain may come from the new graph rather
+than from the layout.
+
+Three questions remain open. The first is the effect of reordering on NTQ
+indexes with 8~KB pages, measured with a graph that is otherwise unchanged;
+this requires an import that follows the file's order instead of the table's.
+The second is its effect on indexes larger than memory, where each distinct
+page read can be a read from storage, so that pages per expansion matter
+directly. The third is how to preserve the order as rows are inserted.
+
+% Sources: FINDINGS "Ginger's node order for the Postgres index" (offline
+% simulation, graph_layout.py, 27.4M PiPNN graph, 8 KB pages, c220g2 data);
+% "Where Ginger's speed comes from (ablation)" (reordering 1.08-1.15x);
+% hn_g5_history.html steps 3-4 (32 KB pages, graph-ordered layout, earlier
+% c220g5 pair, 24,360 -> 25,906 QPS at recall 0.95; 96.2% of edges shared).
+
+\section{Related Work}
+\label{sec:related}
+
+\textbf{Graph-based vector search.} HNSW~\cite{hnsw} searches a hierarchy of
+proximity graphs and is the graph index that pgvector implements.
+DiskANN~\cite{diskann} builds a single-layer graph and searches it from
+solid-state storage. PiPNN~\cite{pipnn} is a recent method for building
+proximity graphs over large datasets. On our dataset it builds a graph in
+about a quarter of the time of pgvector's HNSW build, and the graph gives
+higher throughput at the same recall. Ginger~\cite{ginger} combines PiPNN
+graphs with Nested TurboQuant and an optimized search, and is the library we
+compare against. We do not propose a new graph. We show that a graph built
+outside the database keeps its advantage inside PostgreSQL once it is
+transferred.
+
+\textbf{Vector quantization.} Product quantization~\cite{pq} represents each
+vector by the nearest centroids of its subspaces. RaBitQ~\cite{rabitq}
+quantizes each coordinate of a randomly rotated vector to one bit, with a
+bound on the error of the estimated distance. TurboQuant~\cite{turboquant}
+also rotates vectors randomly, and then quantizes each coordinate with a
+fixed codebook. Ginger's Nested TurboQuant extends the 4-bit codes with
+further bits for reranking. We implement Nested TurboQuant within pgvector's
+page format and measure its effect on a database server.
+
+\textbf{Vector search in relational databases.} pgvector~\cite{pgvector} and
+PASE~\cite{pase} add vector types and approximate nearest neighbor indexes to
+PostgreSQL, and store the indexes in PostgreSQL pages. Zhang et
+al.~\cite{vecdb-limitations} compared PASE with Faiss, traced the difference
+to seven implementation issues, among them buffer-manager overhead, and
+concluded that relational databases have no fundamental limitation for vector
+search. PostgreSQL-V~\cite{pgvector-decoupled} moves the index out of
+PostgreSQL's pages so that in-memory libraries can read it directly, and
+reports 2.9--3.5$\times$ the throughput of pgvector's HNSW index on 10 million
+vectors. Specialized systems such as Milvus~\cite{milvus} manage vectors
+outside a relational database. In contrast, we keep the index in PostgreSQL
+pages behind a buffer manager, so that it remains under PostgreSQL's
+write-ahead logging and replication and can exceed memory. We also separate
+the effect of the graph from that of the system, which an end-to-end
+comparison cannot do.
+
+\textbf{Buffer management.} Harizopoulos et al.~\cite{lookingglass} found that
+buffer management accounts for a large share of the work of a disk-based
+database whose data fits in memory. Pointer swizzling~\cite{graefe-swizzling,
+leanstore} replaces page identifiers with direct pointers in memory, so that a
+cached page is reached without a table lookup. vmcache~\cite{vmcache} uses the
+operating system's page table to translate page identifiers.
+Calico~\cite{calico} uses an array indexed by page identifier, backed by
+virtual memory that is allocated on demand. Predictive
+translation~\cite{predictive-translation} is a further design that aims to
+match the speed of these approaches without their drawbacks. We use Calico
+through pgvectorfast, and show that for graph search its benefit depends on
+load: it is large with one client and smaller at full load, where memory
+bandwidth limits throughput.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We studied why PostgreSQL with pgvector is an order of magnitude slower than
+Ginger, an in-memory vector search library, on 27.4 million 384-dimensional
+vectors. Graph transfer, which loads Ginger's graph into an ordinary pgvector
+index, allowed us to hold the graph fixed and measure the effect of each other
+part of the system.
+
+The gap has three main causes, and their effects multiply. At a recall of
+0.95, Ginger's graph makes pgvector 1.6 to 1.7 times faster than an HNSW graph
+of the same degree, and more at higher recall. Array translation in the
+buffer manager makes it 3.9 times faster with one client, but only 1.5 times
+faster at full load, where memory bandwidth becomes the limit. Nested
+TurboQuant reduces the memory each query reads, and makes it a further 1.4
+times faster with one client and 2.8 times faster at full load. Together,
+these changes reduce Ginger's lead from 9.8 to 1.14 times with one client and
+from 12.5 to 1.7 times at full load. At a recall of 0.99 with one client,
+PostgreSQL is slightly faster than Ginger.
+
+The gap that remains at full load lies partly in statement processing and
+networking, and mostly in the search itself, which reads about three times as
+many bytes from memory per distance as Ginger does. This suggests the next
+steps: a page layout that stores fewer bytes per neighbor, for example by
+moving heap TIDs out of the element tuple; a cheaper replacement for the
+per-search lock; keeping the quality of a transferred graph as rows are
+inserted; and an evaluation of indexes that do not fit in memory
+(Section~\ref{sec:future}).
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}
