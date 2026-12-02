@@ -236,13 +236,22 @@ index_args() {
 # Load every benchmark relation into shared_buffers and fail if anything is
 # left out: a query phase that misses shared_buffers measures the disk, not the
 # index (ef_search=10 went from 8 QPS to 945 QPS here on that alone).
+# PREWARM_SKIP="<relation> ...": leave those (e.g. an index the arm never
+# reads, sharing the table with the one it does) out of the prewarm and the
+# residency check; check_plan is what makes sure no query touches them.
+# PREWARM=0 skips it all: a buffer pool deliberately smaller than the data
+# (bench/cloudlab/hn_g5b_mem.sh), warmed by its own queries instead.
 prewarm_or_die() {
   local t="${1:-$(dataset_table)}"
-  say "prewarming $t + its TOAST table + all their indexes into shared_buffers"
+  if [ "${PREWARM:-1}" = 0 ]; then
+    say "PREWARM=0: not prewarming $t"
+    return 0
+  fi
+  say "prewarming $t + its TOAST table + all their indexes into shared_buffers${PREWARM_SKIP:+ (except $PREWARM_SKIP)}"
 
   # Prewarming an already-resident pool re-reads every block for nothing, so
   # check first. The residency assert below still runs either way.
-  if [ "$("${PSQL[@]}" -v t="$t" -At <<'SQL'
+  if [ "$("${PSQL[@]}" -v t="$t" -v skip="${PREWARM_SKIP:-}" -At <<'SQL'
 SELECT count(*) FROM pg_class c
 LEFT JOIN pg_index i ON i.indexrelid = c.oid
 LEFT JOIN pg_buffercache b
@@ -254,6 +263,7 @@ WHERE c.oid IN (
         UNION ALL SELECT reltoastrelid FROM pg_class WHERE oid = :'t'::regclass AND reltoastrelid <> 0
         UNION ALL SELECT indexrelid FROM pg_index WHERE indrelid IN (
           :'t'::regclass, (SELECT reltoastrelid FROM pg_class WHERE oid = :'t'::regclass)))
+  AND c.relname <> ALL (string_to_array(:'skip', ' '))
   AND pg_relation_size(c.oid) > 0
 GROUP BY c.oid
 HAVING count(b.bufferid) <> pg_relation_size(c.oid) / current_setting('block_size')::int;
@@ -261,7 +271,7 @@ SQL
 )" = "0" ]; then
     echo "already fully resident; skipping prewarm" >&2
   else
-  "${PSQL[@]}" -v t="$t" >/dev/null <<'SQL'
+  "${PSQL[@]}" -v t="$t" -v skip="${PREWARM_SKIP:-}" >/dev/null <<'SQL'
 SELECT pg_prewarm(c.oid) FROM pg_class c
 LEFT JOIN pg_index i ON i.indexrelid = c.oid
 WHERE c.oid IN (
@@ -269,6 +279,7 @@ WHERE c.oid IN (
         UNION ALL SELECT reltoastrelid FROM pg_class WHERE oid = :'t'::regclass AND reltoastrelid <> 0
         UNION ALL SELECT indexrelid FROM pg_index WHERE indrelid IN (
           :'t'::regclass, (SELECT reltoastrelid FROM pg_class WHERE oid = :'t'::regclass)))
+  AND c.relname <> ALL (string_to_array(:'skip', ' '))
   AND pg_relation_size(c.oid) > 0;
 SQL
   fi
@@ -278,7 +289,7 @@ SQL
   # /dev/stderr with O_TRUNC and wipes the run log -- which is how the HNSW
   # build-time lines of the first DBpedia runs were lost.
   local residency
-  residency="$("${PSQL[@]}" -v t="$t" -At -F $'\t' <<'SQL'
+  residency="$("${PSQL[@]}" -v t="$t" -v skip="${PREWARM_SKIP:-}" -At -F $'\t' <<'SQL'
 SELECT c.relname,
        pg_relation_size(c.oid) / current_setting('block_size')::int AS blocks,
        count(b.bufferid) AS cached
@@ -293,6 +304,7 @@ WHERE c.oid IN (
         UNION ALL SELECT reltoastrelid FROM pg_class WHERE oid = :'t'::regclass AND reltoastrelid <> 0
         UNION ALL SELECT indexrelid FROM pg_index WHERE indrelid IN (
           :'t'::regclass, (SELECT reltoastrelid FROM pg_class WHERE oid = :'t'::regclass)))
+  AND c.relname <> ALL (string_to_array(:'skip', ' '))
   AND pg_relation_size(c.oid) > 0
 GROUP BY c.oid, c.relname
 ORDER BY c.relname;
@@ -871,12 +883,22 @@ phase_build_pipnn() {
   [ -f "$FAST_SO" ] || die "no $FAST_SO"
   [ "$(strings "$FAST_SO" | grep -c hnsw.build_graph_file)" -gt 0 ] ||
     die "$FAST_SO has no hnsw.build_graph_file; build the pgvectorfast fork"
-  local lib m="${PIPNN_M:-32}" mwm="${PIPNN_MWM:-8GB}" idx with d
+  local lib m="${PIPNN_M:-32}" mwm="${PIPNN_MWM:-8GB}" idx with d key
   idx="${PIPNN_TABLE}_hnsw_m${m}_ef_construction64"
   with="m = $m, ef_construction = 64"
+  key="embedding vector_l2_ops"
   if [ -n "${PIPNN_QUANTIZER:-}" ]; then
     idx="${idx}_${PIPNN_QUANTIZER}_${PIPNN_RERANK:-ntq12}"
     with="$with, quantizer = '$PIPNN_QUANTIZER', rerank = '${PIPNN_RERANK:-ntq12}'"
+  fi
+  # PIPNN_HALFVEC=<dims>: the same graph as a halfvec expression index, the one
+  # ann_bench --index hnsw_halfvec queries (and names). The import stores each
+  # row through the index's opclass, so the elements hold float16 copies.
+  if [ -n "${PIPNN_HALFVEC:-}" ]; then
+    [ -z "${PIPNN_QUANTIZER:-}" ] || die "PIPNN_HALFVEC and PIPNN_QUANTIZER do not combine"
+    [[ "$PIPNN_HALFVEC" =~ ^[0-9]+$ ]] || die "PIPNN_HALFVEC is the dimension count, e.g. 384"
+    idx="${PIPNN_TABLE}_hnsw_halfvec_m${m}_ef_construction64"
+    key="(embedding::halfvec($PIPNN_HALFVEC)) halfvec_l2_ops"
   fi
   lib="$("$BIN/pg_config" --pkglibdir)"
   stop_server
@@ -966,7 +988,7 @@ PY
 SET maintenance_work_mem = '$mwm';
 SET hnsw.build_graph_file = '$PIPNN_GRAPH';
 \\timing on
-CREATE INDEX $idx ON $PIPNN_TABLE USING hnsw (embedding vector_l2_ops) WITH ($with);
+CREATE INDEX $idx ON $PIPNN_TABLE USING hnsw ($key) WITH ($with);
 SQL
   fi
   report_sizes "$PIPNN_TABLE"

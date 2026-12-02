@@ -157,6 +157,14 @@ def main() -> None:
         **extra,
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
+    if args.query_pool:
+        pool_n = len(np.load(args.query_pool, mmap_mode="r"))
+        pool_n = min(pool_n, args.pool_limit) if args.pool_limit else pool_n
+        meta["query_pool"] = {"file": Path(args.query_pool).name, "size": pool_n,
+                              "warmup_s": args.warmup or None, "evict_first": args.evict_first}
+        with connect(args.dsn) as conn:
+            for name in ("shared_buffers", "debug_io_direct", "io_method", "track_io_timing"):
+                meta[name] = conn.execute("SELECT current_setting(%s, true)", (name,)).fetchone()[0] or None
 
     guc = SEARCH_GUC[args.index]
     sweep = [int(v) for v in args.sweep.split(",")]
@@ -169,6 +177,14 @@ def main() -> None:
             with connect(args.dsn) as conn:
                 check_plan(conn, ds, args, index_name, test[0], guc, value)
         vm_before = vmstat()
+        if args.query_pool:
+            result = {**meta, "search_param": guc, "search_value": value,
+                      **pool_point(args, ds, test, neighbors, index_name, guc, value)}
+            result["memory"] = memory_check(args, ds, vm_before)
+            rows.append(result)
+            print_row(result)
+            log(f"  io: {json.dumps(result['io'])}")
+            continue
         ids, latencies_ns, wall_ns, executed = run_queries(
             args.dsn, ds, test, args.k, guc, value, args.clients, args.duration,
             index=args.index)
@@ -241,6 +257,20 @@ def parse_args() -> argparse.Namespace:
                    "only way to measure two pgvector indexes independently: HNSW and IVFFlat "
                    "share an operator on the same operand types, so no query shape reaches one "
                    "and not the other, and on a single table the planner picks on cost")
+    r.add_argument("--query-pool", metavar="NPY",
+                   help="drive the timed window with these load queries (no ground truth) instead of "
+                        "the test queries, each worker cycling its own slice and checking the "
+                        "deadline after every query; recall then comes from one untimed pass over "
+                        "the test queries after the window. For runs where the index does not fit "
+                        "in memory: the test queries alone touch only a small part of it. Records "
+                        "the window's buffer reads and hits (index, heap) and pg_stat_io read time")
+    r.add_argument("--pool-limit", type=int, default=0,
+                   help="with --query-pool: use only its first N queries (default: all)")
+    r.add_argument("--warmup", type=float, default=0.0,
+                   help="with --query-pool: seconds of untimed pool queries before each point's window")
+    r.add_argument("--evict-first", action="store_true",
+                   help="with --query-pool: empty shared_buffers (pg_buffercache_evict_all) before each "
+                        "point; with --duration 0, one pass over the pool then measures its footprint")
     r.add_argument("--reload", action="store_true", help="drop and reload the table")
     r.add_argument("--dsn", default=DEFAULT_DSN, help=f"libpq connection string (default: {DEFAULT_DSN!r})")
     r.add_argument("--no-save", action="store_true", help="don't append results to bench/results/")
@@ -261,6 +291,12 @@ def parse_args() -> argparse.Namespace:
         p.error("--quantizer only applies to --index hnsw")
     if args.rerank and not args.quantizer:
         p.error("--rerank needs --quantizer")
+    global QUERY_POOL_MODE
+    QUERY_POOL_MODE = bool(args.query_pool)
+    if (args.pool_limit or args.warmup or args.evict_first) and not args.query_pool:
+        p.error("--pool-limit, --warmup and --evict-first need --query-pool")
+    if args.query_pool and args.index in ("none", "rtt"):
+        p.error(f"--query-pool needs an index, not --index {args.index}")
     if args.index in ("none", "rtt") and args.sweep != "0":
         p.error(f"--sweep has no effect with --index {args.index}")
     if args.index not in ("none", "rtt"):
@@ -280,6 +316,7 @@ def parse_args() -> argparse.Namespace:
 
 # GUCs from --set, applied on every connection (query workers inherit this via fork)
 EXTRA_SETTINGS: dict[str, str] = {}
+QUERY_POOL_MODE = False  # set by parse_args when --query-pool is given
 
 
 def connect(dsn: str) -> psycopg.Connection:
@@ -309,6 +346,14 @@ def load_table(conn: psycopg.Connection, ds: datasets.Dataset, reload: bool) -> 
     table = ident(ds.table)
     exists = conn.execute("SELECT to_regclass(%s) IS NOT NULL", (table,)).fetchone()[0]
     if exists and not reload:
+        # A --query-pool run's buffer pool can be a fraction of the table, and
+        # count(*) is then a full read of it from disk on every invocation;
+        # reltuples comes from the last index build or ANALYZE (it can be off
+        # by a row), so within 0.01% is taken as the full table there.
+        if QUERY_POOL_MODE:
+            est = conn.execute("SELECT reltuples::bigint FROM pg_class WHERE oid = %s::regclass", (table,)).fetchone()[0]
+            if abs(est - len(ds.train)) <= max(1, len(ds.train) // 10_000):
+                return
         count = conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
         if count == len(ds.train):
             return
@@ -515,7 +560,9 @@ def memory_check(args, ds, before: dict | None) -> dict:
         if out["pswpin"] or out["pswpout"]:
             sys.exit(f"error: the machine swapped during this sweep point ({out}); the data does "
                      f"not fit in memory alongside everything else running")
-    if args.index != "rtt":
+    # --query-pool runs are about not being resident; pool_point records the
+    # index's and heap's residency instead.
+    if args.index != "rtt" and not args.query_pool:
         with connect(args.dsn) as conn:
             res = residency(conn, ds.table)
         if res is not None:
@@ -630,6 +677,137 @@ def query_worker(dsn, query, guc, value, k, vectors, duration=0.0, nparams=1, ba
                 break
         end = time.monotonic_ns()
     return ids, np.asarray(latencies, dtype=np.int64), start, end
+
+
+# --- load-query pool (--query-pool) ------------------------------------------
+
+
+def io_snapshot(conn, table: str, index_name: str) -> dict:
+    """Cumulative buffer reads/hits of the table's heap and of the measured
+    index, and client backends' relation reads in pg_stat_io (read_time is
+    filled only with track_io_timing on). With debug_io_direct every read is a
+    device read; otherwise it may come from the page cache."""
+    idx = conn.execute("SELECT idx_blks_read, idx_blks_hit FROM pg_statio_all_indexes "
+                       "WHERE indexrelid = %s::regclass", (index_name,)).fetchone()
+    heap = conn.execute("SELECT heap_blks_read, heap_blks_hit FROM pg_statio_all_tables "
+                        "WHERE relid = %s::regclass", (table,)).fetchone()
+    io = conn.execute("SELECT coalesce(sum(reads), 0), coalesce(sum(read_time), 0) FROM pg_stat_io "
+                      "WHERE backend_type = 'client backend' AND object = 'relation'").fetchone()
+    return {"index_read": int(idx[0]), "index_hit": int(idx[1]),
+            "heap_read": int(heap[0]), "heap_hit": int(heap[1]),
+            "reads": int(io[0]), "read_time_ms": float(io[1])}
+
+
+def relation_resident(conn, rel: str) -> float | None:
+    """Fraction of a relation's main-fork blocks in shared_buffers."""
+    if not conn.execute("SELECT 1 FROM pg_extension WHERE extname = 'pg_buffercache'").fetchone():
+        return None
+    blocks, cached = conn.execute(
+        """SELECT pg_relation_size(%(r)s::regclass) / current_setting('block_size')::int,
+                  (SELECT count(*) FROM pg_buffercache b
+                    WHERE b.relfilenode = pg_relation_filenode(%(r)s::regclass)
+                      AND b.reldatabase = (SELECT oid FROM pg_database WHERE datname = current_database())
+                      AND b.relforknumber = 0)""", {"r": rel}).fetchone()
+    return round(cached / blocks, 5) if blocks else None
+
+
+def pool_point(args, ds, test, neighbors, index_name, guc, value) -> dict:
+    """One sweep point driven by the load-query pool: optional eviction and
+    warm-up, the timed window with its I/O counters, then recall from one
+    untimed pass over the test queries (skipped for a single-pass footprint
+    run, --duration 0, which would otherwise add the test queries' pages)."""
+    table = ident(ds.table)
+    query, nparams = query_sql(ds, args.index, args.k, value)
+    if args.evict_first:
+        with connect(args.dsn) as conn:
+            conn.execute("CREATE EXTENSION IF NOT EXISTS pg_buffercache")
+            conn.execute("SELECT pg_buffercache_evict_all()")
+    if args.warmup:
+        run_pool(args, query, nparams, guc, value, args.warmup)
+    with connect(args.dsn) as conn:
+        before = io_snapshot(conn, table, index_name)
+    lat, wall, executed = run_pool(args, query, nparams, guc, value, args.duration)
+    with connect(args.dsn) as conn:
+        after = io_snapshot(conn, table, index_name)
+        index_res, heap_res = relation_resident(conn, index_name), relation_resident(conn, table)
+    d = {k: after[k] - before[k] for k in before}
+    io = {**{k: round(v, 3) if isinstance(v, float) else v for k, v in d.items()},
+          # pg_stat_io counts every relation read a client backend issues;
+          # the per-relation counters below miss reads that pgvectorfast's
+          # Calico buffer lookup issues itself, so compare arms on this one.
+          "reads_per_q": round(d["reads"] / executed, 3),
+          "index_read_per_q": round(d["index_read"] / executed, 3),
+          "heap_read_per_q": round(d["heap_read"] / executed, 3),
+          "index_hit_ratio": round(d["index_hit"] / max(d["index_hit"] + d["index_read"], 1), 5),
+          "heap_hit_ratio": round(d["heap_hit"] / max(d["heap_hit"] + d["heap_read"], 1), 5),
+          "read_us": round(1000 * d["read_time_ms"] / d["reads"], 2) if d["reads"] and d["read_time_ms"] else None,
+          "index_resident": index_res, "heap_resident": heap_res}
+    out = summarize(np.zeros((1, args.k), dtype=np.int64), np.zeros((1, args.k), dtype=np.int64),
+                    args.k, lat, wall, executed)
+    out["recall"] = None
+    if args.duration:
+        # Recall does not depend on concurrency, and one client pays every
+        # miss in series: at a small buffer pool 1,000 queries take minutes.
+        ids, *_ = run_queries(args.dsn, ds, test, args.k, guc, value, max(args.clients, 30), 0.0,
+                              index=args.index)
+        out["recall"] = summarize(ids, neighbors, args.k, np.ones(1), 1)["recall"]
+    out["io"] = io
+    return out
+
+
+def run_pool(args, query, nparams, guc, value, duration):
+    """Pool queries split across args.clients workers (contiguous slices of a
+    shuffled pool). duration > 0: each worker cycles its slice until the
+    deadline, checked after every query; 0: one pass. Returns (latencies ns,
+    wall ns, queries executed)."""
+    n = len(np.load(args.query_pool, mmap_mode="r"))
+    n = min(n, args.pool_limit) if args.pool_limit else n
+    bounds = [(int(s[0]), int(s[-1]) + 1) for s in np.array_split(np.arange(n), args.clients)]
+    jobs = [(args.dsn, query, guc, value, args.query_pool, lo, hi, duration, nparams) for lo, hi in bounds]
+    if args.clients == 1:
+        outputs = [pool_worker(*jobs[0])]
+    else:
+        with mp.Manager() as manager:
+            barrier = manager.Barrier(args.clients)
+            with mp.get_context("fork").Pool(args.clients) as pool:
+                outputs = pool.starmap(pool_worker, [(*job, barrier) for job in jobs])
+    lat = np.concatenate([o[0] for o in outputs])
+    wall = max(o[2] for o in outputs) - min(o[1] for o in outputs)
+    return lat, wall, len(lat)
+
+
+def pool_worker(dsn, query, guc, value, path, lo, hi, duration, nparams=1, barrier=None):
+    vectors = np.array(np.load(path, mmap_mode="r")[lo:hi])
+    latencies = []
+    with connect(dsn) as conn, conn.cursor() as cur:
+        if guc:
+            conn.execute(f"SET {guc} = {int(value)}")
+        cur.execute(query, (vectors[0],) * nparams, prepare=True)
+        cur.fetchall()
+        if barrier is not None:
+            barrier.wait()
+        start = time.monotonic_ns()
+        deadline = start + int(duration * 1e9) if duration else 0
+        # Timed runs start at a random place in the slice: at a few queries
+        # per second a window gets through only the first few dozen, and
+        # starting at 0 every time replayed the same ones in every warm-up
+        # and window, so each point found the previous one's pages cached.
+        # A single pass (duration 0, the footprint run) goes in order.
+        i = int(np.random.default_rng().integers(len(vectors))) if duration else 0
+        while True:
+            t0 = time.perf_counter_ns()
+            cur.execute(query, (vectors[i],) * nparams, prepare=True)
+            cur.fetchall()
+            latencies.append(time.perf_counter_ns() - t0)
+            i += 1
+            if deadline:
+                if time.monotonic_ns() >= deadline:
+                    break
+                i %= len(vectors)
+            elif i == len(vectors):
+                break
+        end = time.monotonic_ns()
+    return np.asarray(latencies, dtype=np.int64), start, end
 
 
 def summarize(ids, neighbors, k, latencies_ns, wall_ns, executed=None) -> dict:

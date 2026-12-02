@@ -46,7 +46,23 @@ case "${CALLGRAPH:-fp}" in
   *) CG=(--call-graph "${CALLGRAPH:-fp}") ;;
 esac
 perf record -a "${CG[@]}" -F 499 -o "$OUT/$NAME.perf.data" -- sleep "$WIN" 2>"$OUT/$NAME.record.log"
+# Newer perf event tables (6.x) call the walk-cycle event walk_active; an
+# unknown event name fails at once, so the fallback costs no window time.
 perf stat -a -o "$OUT/$NAME.tlb.txt" \
   -e cycles,ref-cycles,dtlb_load_misses.miss_causes_a_walk,dtlb_load_misses.walk_completed,dtlb_load_misses.walk_duration,dtlb_load_misses.stlb_hit \
-  -- sleep "$WIN"
+  -- sleep "$WIN" 2>/dev/null ||
+  perf stat -a -o "$OUT/$NAME.tlb.txt" \
+    -e cycles,ref-cycles,dtlb_load_misses.miss_causes_a_walk,dtlb_load_misses.walk_completed,dtlb_load_misses.walk_active,dtlb_load_misses.stlb_hit \
+    -- sleep "$WIN" ||
+  echo "TLB walk events unavailable" > "$OUT/$NAME.tlb.txt"
+# PRECISE=1: a fifth window of precise (PEBS) samples without call stacks, for
+# attributing time inside inlined code to source lines: where the cycles land
+# and which loads miss the L3. Named .pdata so perf_export.sh leaves it to
+# perf_hotlines.sh. Falls back to cycles alone, then to nothing.
+if [ "${PRECISE:-0}" = 1 ]; then
+  perf record -a -F 499 -e cycles:pp -e mem_load_retired.l3_miss:pp -o "$OUT/$NAME.precise.pdata" \
+      -- sleep "$WIN" 2>"$OUT/$NAME.precise.log" ||
+    perf record -a -F 499 -e cycles:pp -o "$OUT/$NAME.precise.pdata" -- sleep "$WIN" 2>>"$OUT/$NAME.precise.log" ||
+    echo "precise sampling unavailable" >> "$OUT/$NAME.precise.log"
+fi
 echo "profiles in $OUT/$NAME.*"
