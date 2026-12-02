@@ -28,6 +28,10 @@ simd_dir = Path(sys.argv[5]) if len(sys.argv) > 5 else None
 # The second tab: the account of the experiments, in order (static HTML)
 HISTORY = (Path(__file__).resolve().parent / "hn_g5_history.html")
 history_html = HISTORY.read_text() if HISTORY.exists() else ""
+# The third tab: index page layouts, computed from the on-disk structs
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hn_g5_pages  # noqa: E402
+pages_html = hn_g5_pages.html()
 s = json.loads((plotdir / "summary.json").read_text())
 
 ARMS = [
@@ -833,8 +837,9 @@ SCRIPT = '<script>\n(() => {\n  const ARMS = __ARMS__;\n  const hidden = new Set
 TABS_SCRIPT = """<script>
 (() => {
   // Runs after the chart script, which measures each legend while Results is showing.
-  const tabs = { results: document.getElementById("tab-btn-results"), log: document.getElementById("tab-btn-log") };
-  const panels = { results: document.getElementById("tab-results"), log: document.getElementById("tab-log") };
+  const names = ["results", "log", "pages"];
+  const tabs = Object.fromEntries(names.map((n) => [n, document.getElementById("tab-btn-" + n)]));
+  const panels = Object.fromEntries(names.map((n) => [n, document.getElementById("tab-" + n)]));
   const show = (name, push) => {
     if (!panels[name]) name = "results";
     for (const k of Object.keys(panels)) {
@@ -848,7 +853,7 @@ TABS_SCRIPT = """<script>
     b.addEventListener("click", () => { show(k, true); window.scrollTo(0, 0); });
     b.addEventListener("keydown", (e) => {
       if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
-      const next = k === "results" ? "log" : "results";
+      const i = names.indexOf(k), next = names[(i + (e.key === "ArrowRight" ? 1 : names.length - 1)) % names.length];
       show(next, true); tabs[next].focus();
     });
   }
@@ -951,11 +956,21 @@ code {{ font-family: var(--mono); font-size: 0.88em; }}
 .paper-meta {{ color: var(--muted); font-size: 0.9rem; }}
 .paper section {{ gap: 10px; }}
 .paper h3 {{ font-size: 1.05rem; }}
+.paper h4 {{ font-family: var(--sans); font-size: 0.95rem; margin: 8px 0 0; }}
+.paper li ul {{ margin-top: 6px; }}
 .paper ul, .paper ol {{ margin: 0; padding-left: 1.4em; display: grid; gap: 6px; }}
 .paper .abstract {{ padding: 14px 18px; background: var(--head); border-radius: 4px; }}
 .paper .abstract p {{ font-size: 0.97rem; }}
 .paper caption {{ caption-side: top; text-align: left; font-size: 0.85rem; color: var(--muted); padding-bottom: 6px; }}
 .paper em {{ font-style: italic; }}
+.paper.pages {{ max-width: 1000px; }}
+.paper.pages > section > p, .paper.pages > section > ul, .paper.pages .paper-meta {{ max-width: 74ch; }}
+.paper figure {{ margin: 0; display: grid; gap: 8px; }}
+.paper figcaption {{ font-size: 0.92rem; color: var(--muted); max-width: 74ch; }}
+svg.dia {{ display: block; width: 100%; min-width: 760px; height: auto; font-family: var(--sans); }}
+svg.dia rect:hover {{ opacity: 0.8; }}
+table.ctypes td.f {{ white-space: normal; text-align: left; min-width: 32ch; font-size: 0.85rem; }}
+table.ctypes td {{ text-align: left; }}
 </style>
 <main>
 <header>
@@ -967,6 +982,7 @@ code {{ font-family: var(--mono); font-size: 0.88em; }}
 <nav class="tabs" role="tablist" aria-label="Views">
   <button type="button" role="tab" id="tab-btn-results" aria-controls="tab-results" aria-selected="true">Results</button>
   <button type="button" role="tab" id="tab-btn-log" aria-controls="tab-log" aria-selected="false">How we got here</button>
+  <button type="button" role="tab" id="tab-btn-pages" aria-controls="tab-pages" aria-selected="false">Page layouts</button>
 </nav>
 <div id="tab-results" role="tabpanel" aria-labelledby="tab-btn-results" class="panel">
 {''.join(sections)}
@@ -993,6 +1009,9 @@ code {{ font-family: var(--mono); font-size: 0.88em; }}
 </div>
 <div id="tab-log" role="tabpanel" aria-labelledby="tab-btn-log" class="panel" hidden>
 {history_html}
+</div>
+<div id="tab-pages" role="tabpanel" aria-labelledby="tab-btn-pages" class="panel" hidden>
+{pages_html}
 </div>
 </main>
 {SCRIPT}

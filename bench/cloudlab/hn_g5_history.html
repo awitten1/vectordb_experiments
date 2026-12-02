@@ -7,7 +7,8 @@
 <section class="abstract">
   <h3>Abstract</h3>
   <p>We measured approximate nearest-neighbour search inside PostgreSQL (pgvector and the pgvectorfast fork) against
-  Ginger, an in-process library, on 27.4 million 384-dimensional vectors. After a baseline across six
+  Ginger, an in-process library, on 27.4 million 384-dimensional sentence embeddings of Hacker News items, with
+  1,000 held-out items as queries and recall@10 against exact ground truth. After a baseline across six
   configurations, we took the fastest PostgreSQL configuration (pgvectorfast searching a PiPNN graph with 4-bit
   TurboQuant codes, "tq4") and tested a series of changes. We tried each one because the previous measurement
   pointed to it: larger database pages, a graph-ordered physical layout, a cap on how many candidates are
@@ -19,22 +20,75 @@
 </section>
 
 <section>
-  <h3>1&nbsp;&nbsp;Experimental setup</h3>
+  <h3>1&nbsp;&nbsp;Workload and experimental setup</h3>
+
+  <h4>1.1&nbsp;&nbsp;Dataset</h4>
+  <p>The corpus is ClickHouse's public Hacker News embeddings dataset: 28,737,557 Hacker News items, stories and
+  comments, each embedded with the sentence-transformers model <code>all-MiniLM-L6-v2</code> into a
+  384-dimensional float32 vector. The dataset is published for cosine similarity. Every vector has unit norm (the
+  largest deviation is 1.8 × 10<sup>−7</sup>), so Euclidean (L2) distance ranks neighbours exactly as cosine
+  does, and every engine here computes L2.</p>
+  <p>We prepared the base set as follows:</p>
+  <ol>
+    <li>Order the items by their Hacker News id, so the base set does not depend on the file's layout.</li>
+    <li>Remove exact duplicate vectors, keeping the lowest id of each. Hacker News repeats a great deal of text
+    (empty comments, reposts), and identical vectors make the boundary of a top-10 a tie that no engine
+    can resolve. This removed 1,281,798 vectors (4.5%).</li>
+    <li>Hold out a fixed, seeded pool of 10,000 items as candidate queries.</li>
+  </ol>
+  <p>The base set is the remaining 27,445,759 vectors, about 42 GB of floats. Row <em>i</em> of the base set is
+  row id <em>i</em> in the database table.</p>
+
+  <h4>1.2&nbsp;&nbsp;Queries and ground truth</h4>
+  <p>The queries are 1,000 of the held-out items. They come from the same corpus and distribution as the base
+  set, but none is in it.</p>
+  <ul>
+    <li><strong>Ground truth:</strong> for each query, the exact 100 nearest neighbours, computed by brute force
+    and re-sorted with float64 distances.</li>
+    <li><strong>Unambiguous queries only:</strong> exact deduplication misses near-copies, because the same text
+    embedded twice can differ by float noise of about 10<sup>−7</sup>. Queries are taken from the pool in order,
+    and one is kept only if its top 10 is well defined:
+      <ul>
+        <li>its nearest neighbour is at least 10<sup>−5</sup> away, so it has no near-copy in the base set;</li>
+        <li>its 10th and 11th neighbours differ in distance by at least 10<sup>−5</sup>.</li>
+      </ul>
+    The first 1,000 queries that pass are used. 38 of the first 1,266 candidates (3.0%) failed.</li>
+    <li><strong>Accuracy:</strong> recall@10, the fraction of the true 10 nearest neighbours among the 10 results
+    returned, averaged over the 1,000 queries.</li>
+  </ul>
+
+  <h4>1.3&nbsp;&nbsp;How queries are issued</h4>
+  <ul>
+    <li><strong>The query:</strong> every PostgreSQL query is the k-nearest-neighbour statement
+    <code>SELECT id FROM items ORDER BY embedding &lt;-&gt; $1 LIMIT 10</code>. It is prepared once per
+    connection, and the query vector (about 1.5 KB) is passed as a parameter.</li>
+    <li><strong>Plan and transactions:</strong> the plan is checked to be an index scan on the index under test.
+    Each query runs in its own transaction.</li>
+    <li><strong>Search width:</strong> the HNSW setting <code>hnsw.ef_search</code> (or Ginger's beam width) sets
+    how many candidates the search keeps. Each sweep holds it at 10, 20, 40, 80, 160, 320, 640 and 1000.</li>
+    <li><strong>Clients:</strong> the load is closed-loop. With <em>N</em> clients, each is a separate process
+    with its own connection, the 1,000 queries are split into <em>N</em> contiguous slices, and each client
+    issues its slice in turn, one query at a time and with no think time, repeating the slice until 60 s have
+    passed. All clients start together. Throughput is the total number of queries completed divided by the wall
+    time. Since each query is issued many times, recall is computed once per distinct query.</li>
+    <li><strong>Ginger:</strong> answers the same 1,000 queries in-process, with the same k and widths, splitting
+    them among its threads by stride.</li>
+  </ul>
+
+  <h4>1.4&nbsp;&nbsp;Platform and protocol</h4>
   <p>All runs use the same two CloudLab c220g5 nodes:</p>
   <ul>
     <li><strong>Hardware:</strong> each node has 2 × Xeon Silver 4114 (20 cores, 40 hardware threads, AVX-512) and
     192 GB DDR4-2400. The clock is pinned at the 2.2 GHz base frequency, with turbo off.</li>
     <li><strong>Roles:</strong> one node runs PostgreSQL 18.6. The other runs the benchmark clients, over a
     dedicated LAN, and Ginger, in-process. Ginger therefore never touches the network.</li>
-    <li><strong>Data:</strong> 27,445,759 MiniLM embeddings of Hacker News comments, queried with 1,000 held-out
-    vectors against exact top-10 ground truth.</li>
-    <li><strong>Measurement:</strong> each point holds one search width (<code>ef_search</code>, or Ginger's beam
-    width) for 60 s, with every relation prewarmed and checked resident in a 112 GB buffer pool backed by 2 MB
-    huge pages.</li>
+    <li><strong>Memory residency:</strong> every relation is prewarmed and checked resident in a 112 GB buffer
+    pool backed by 2 MB huge pages before each sweep, so no query reads from disk.</li>
     <li><strong>Comparison:</strong> we compare engines at matched recall, interpolating between neighbouring
     widths linearly in recall and in log QPS.</li>
     <li><strong>Load:</strong> "full load" means 60 client connections for PostgreSQL and 40 threads for Ginger,
-    unless stated otherwise.</li>
+    unless stated otherwise. Each client has one query in flight, so 60 clients means at most 60 concurrent
+    queries.</li>
   </ul>
   <p>Where a change could be toggled at run time, we measured it against a control in the same server session.
   Otherwise the control is the preceding run of the same configuration. Repeated runs of one configuration agree
@@ -286,6 +340,11 @@
 <section>
   <h3>12&nbsp;&nbsp;Threats to validity</h3>
   <ul>
+    <li><strong>The queries are corpus items:</strong> held-out items, not text written as search queries.
+    Real queries may be shorter and lie elsewhere in the embedding space, which could change recall at a given
+    width.</li>
+    <li><strong>Repeated queries:</strong> each client repeats its slice of the 1,000 queries for 60 s, so the
+    same graph regions are revisited and caches may favour them. This applies equally to both engines.</li>
     <li><strong>Single runs:</strong> each configuration was measured once per point. Differences under about 3%
     are within run-to-run variation.</li>
     <li><strong>Graph rebuild:</strong> the graph-ordered layout came with a rebuilt graph, so the layout's
