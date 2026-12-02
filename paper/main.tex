@@ -471,7 +471,7 @@ within 0.004 of recall with floats at every beam size we tested.
 \section{Evaluation}
 \label{sec:eval}
 
-We measure throughput against recall for six configurations:
+We measure throughput against recall for eight configurations:
 \begin{itemize}
   \item \textbf{pgvector, HNSW}: pgvector 0.8.7 on an HNSW index that it
     builds itself, with $m = 32$ and an \texttt{ef\_construction} of 64. With
@@ -481,9 +481,19 @@ We measure throughput against recall for six configurations:
   \item \textbf{pgvectorfast, PiPNN}: pgvectorfast on the transferred PiPNN index.
   \item \textbf{pgvectorfast, PiPNN, NTQ}: pgvectorfast on an NTQ index of the
     same PiPNN graph, with the rerank limited to 100 candidates.
+  \item \textbf{pgvectorfast, PiPNN, NTQ}: pgvectorfast on an NTQ index of the
+    same PiPNN graph, with the rerank limited to 100 candidates.
   \item \textbf{pgvectorfast, PiPNN, NTQ, lock}: the same, with pgvector's
     per-search lock (Section~\ref{sec:lock}). All other pgvectorfast
     configurations run without it.
+  \item \textbf{pgvectorfast, PiPNN, NTQ, 32~KB pages}: the NTQ
+    configuration on a PostgreSQL built with 32~KB pages, with the index in
+    table order as in the configurations above.
+  \item \textbf{pgvectorfast, PiPNN, NTQ, 32~KB pages, reordered}: the same,
+    with the table loaded in the node order of Ginger's reordered graph, so
+    that the imported index follows that order. The graph was rebuilt for
+    this configuration and shares 96.2\% of its edges with the graph of the
+    other PiPNN configurations.
   \item \textbf{Ginger}: Ginger's recommended configuration. Ginger runs inside
     the benchmark process, so its queries cross no network and no SQL layer.
 \end{itemize}
@@ -503,7 +513,7 @@ Table~\ref{tab:qps} gives throughput at three levels of recall.
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{figures/fig8.pdf}
-  \caption{Throughput against recall@10 for the six configurations, with one client (a) and at full load (b).}
+  \caption{Throughput against recall@10 for six of the configurations, with one client (a) and at full load (b). The two 32~KB configurations appear only in Table~\ref{tab:qps}.}
   \label{fig:fullload}
 \end{figure*}
 
@@ -511,6 +521,11 @@ Table~\ref{tab:qps} gives throughput at three levels of recall.
 % g5hp-pgvector-hnsw, g5hp-ginger (earlier c220g5 pair, 2026-11-25);
 % g5b-pgv-pipnn, g5b-pvf-pipnn-nolock, g5b-tq4-nolock-rr100, g5b-tq4-lock-rr100
 % (2026-11-28). pgvector on HNSW at full load: 60 clients.
+% 32 KB, reordered (earlier pair, 2026-11-25): one client g5hp32kro-rr10simd
+% (scan lock on); full load g5nolock-off (ef 10-160) and g5nolock-full
+% (ef 320-1000), 90 clients, scan lock off.
+% 32 KB, table order (earlier pair): g5hp32k-pgvectorfast-tq4, 1 and 60 clients,
+% scan lock on, no rerank limit, scalar rerank (bench/profiles/hn-g5-32k).
 \begin{table}[t]
   \caption{Queries per second at equal recall@10}
   \label{tab:qps}
@@ -527,6 +542,8 @@ Table~\ref{tab:qps} gives throughput at three levels of recall.
     pgvectorfast, PiPNN    & 1,373 & 962   & 395 & 14,304 & 9,207  & 3,377  \\
     \quad + NTQ            & 1,828 & 1,358 & 626 & 39,564 & 25,941 & 9,813  \\
     \quad + NTQ, lock      & 1,839 & 1,342 & 619 & 34,043 & 23,599 & 9,495  \\
+    \quad + NTQ, 32 KB & 1,572 & 1,058 & 403 & 36,020 & 24,360 & 9,054 \\
+    \quad + NTQ, 32 KB, reord. & 1,915 & 1,387 & 650 & 45,110 & 30,150 & 11,991 \\
     Ginger                 & 2,512 & 1,555 & 593 & 71,578 & 43,973 & 15,768 \\
     \hline
   \end{tabular}

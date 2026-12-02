@@ -1,4 +1,4 @@
-"""Throughput against recall@10 for the six configurations of the evaluation, with one
+"""Throughput against recall@10 for six configurations of the evaluation, with one
 client and at full load (c220g5). Each point is one ef_search (beam width for Ginger):
 10, 20, 40, 80, 160, 320, 640, 1000; 60 s each over the same 1,000 queries.
 
@@ -32,6 +32,10 @@ S = [  # name, colour, marker, recall, QPS one client, QPS full load
     ("pgvectorfast, PiPNN, NTQ, lock", "#9467bd", "v",
      [0.7197, 0.844, 0.919, 0.9635, 0.9849, 0.9941, 0.9973, 0.9983],
      [2720, 2261, 1714, 1207, 795, 506, 303, 206], [50451, 42068, 31684, 20758, 12846, 7447, 4138, 2813]),
+    # The two 32 KB configurations of Table III are not plotted until they are re-swept:
+    # ("pgvectorfast, PiPNN, NTQ, 32 KB pages, reordered", "#8c564b", "X",
+    #  [0.7242, 0.8486, 0.9183, 0.9641, 0.9861, 0.9937, 0.9972, 0.9984],
+    #  [2698, 2352, 1779, 1241, 826, 518, 303, 209], [74495, 58464, 41132, 26259, 16105, 9064, 4907, 3307]),
     ("Ginger", "#d62728", "D",
      [0.7166, 0.849, 0.9232, 0.9636, 0.9856, 0.994, 0.9972, 0.9983],
      [5008, 3440, 2177, 1311, 789, 458, 252, 149], [147169, 99124, 61724, 37021, 21913, 11691, 5894, 4047]),
