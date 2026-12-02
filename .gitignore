@@ -1,2 +1,4 @@
 postgres/
 .cache/
+.DS_Store
+*.tmp
