@@ -238,6 +238,40 @@ can fetch their rows from the table.
 All experiments in this paper are run on a 2 socket Intel Xeon Silver with 10 cores and 20 hardware threads on each socket, totaling 20 cores and 40 hardware threads.  The machine has 192 GB of DDR4 RAM split across two NUMA nodes.
 Each core is fixed at 2.2 GHz.
 
+\textbf{Storage.} The database is stored on an Intel S3520 480~GB SATA SSD,
+connected over a 6~Gb/s link. Only the larger than memory experiments in
+in Section~\ref{sec:ooc} read from it while they are
+measured. We measured the performance of the SSD using fio. We configured
+fio to use direct I/O with random synchronous reads,
+so that each fio process keeps a single read in flight.
+Table~\ref{tab:ssd} gives its random read throughput.
+A single process reads a 32~KB page in 340~$\mu$s on average,
+or 2,900 pages per second. With more processes, the SSD saturates 14,600
+reads per second for 32~KB blocks, which equals 480~MB/s.
+Beyond that, latency grows and throughput does not increase.
+
+% Sources: bench/cloudlab/ssd_fio.sh on the database server c220g5-120113
+% (2026-12-04, fio 3.36, read-only on /dev/sda4, 20 s per job after 3 s ramp,
+% psync for the table, libaio for the queue-depth sweep); summary in
+% bench/profiles/ssd-fio-120113/summary.md (ssd_fio_report.py).
+\begin{table}[t]
+  \caption{Random reads from the SSD with one read in flight per process:
+    reads per second (mean latency in $\mu$s)}
+  \label{tab:ssd}
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabular}{@{}lrrrr@{}}
+    \hline
+    Processes & 1 & 16 & 64 & 256 \\
+    \hline
+    4~KB  & 6,873 (145) & 61,375 (260)   & 63,913 (1,000) & 63,744 (4,014) \\
+    8~KB  & 5,679 (175) & 40,724 (392)   & 41,787 (1,530) & 41,933 (6,102) \\
+    32~KB & 2,912 (342) & 12,437 (1,285) & 14,597 (4,382) & 14,638 (17,467) \\
+    \hline
+  \end{tabular}
+\end{table}
+
 PostgreSQL is configured to use huge pages for its buffer pool in all experiments.
 Additionally, unless otherwise mentioned, recall is 10@10 recall.
 
@@ -481,8 +515,6 @@ We measure throughput against recall for eight configurations:
   \item \textbf{pgvectorfast, PiPNN}: pgvectorfast on the transferred PiPNN index.
   \item \textbf{pgvectorfast, PiPNN, NTQ}: pgvectorfast on an NTQ index of the
     same PiPNN graph, with the rerank limited to 100 candidates.
-  \item \textbf{pgvectorfast, PiPNN, NTQ}: pgvectorfast on an NTQ index of the
-    same PiPNN graph, with the rerank limited to 100 candidates.
   \item \textbf{pgvectorfast, PiPNN, NTQ, lock}: the same, with pgvector's
     per-search lock (Section~\ref{sec:lock}). All other pgvectorfast
     configurations run without it.
@@ -491,9 +523,10 @@ We measure throughput against recall for eight configurations:
     table order as in the configurations above.
   \item \textbf{pgvectorfast, PiPNN, NTQ, 32~KB pages, reordered}: the same,
     with the table loaded in the node order of Ginger's reordered graph, so
-    that the imported index follows that order. The graph was rebuilt for
-    this configuration and shares 96.2\% of its edges with the graph of the
-    other PiPNN configurations.
+    that the imported index follows that order. The two 32~KB configurations
+    search the same PiPNN graph, a second build of it whose recall is within
+    0.005 of the other PiPNN configurations' at every beam search size, so
+    they differ only in the order of the index.
   \item \textbf{Ginger}: Ginger's recommended configuration. Ginger runs inside
     the benchmark process, so its queries cross no network and no SQL layer.
 \end{itemize}
@@ -513,7 +546,7 @@ Table~\ref{tab:qps} gives throughput at three levels of recall.
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{figures/fig8.pdf}
-  \caption{Throughput against recall@10 for six of the configurations, with one client (a) and at full load (b). The two 32~KB configurations appear only in Table~\ref{tab:qps}.}
+  \caption{Throughput against recall@10 for the eight configurations, with one client (a) and at full load (b). The 32~KB configurations are dashed.}
   \label{fig:fullload}
 \end{figure*}
 
@@ -521,11 +554,11 @@ Table~\ref{tab:qps} gives throughput at three levels of recall.
 % g5hp-pgvector-hnsw, g5hp-ginger (earlier c220g5 pair, 2026-11-25);
 % g5b-pgv-pipnn, g5b-pvf-pipnn-nolock, g5b-tq4-nolock-rr100, g5b-tq4-lock-rr100
 % (2026-11-28). pgvector on HNSW at full load: 60 clients.
-% 32 KB, reordered (earlier pair, 2026-11-25): one client g5hp32kro-rr10simd
-% (scan lock on); full load g5nolock-off (ef 10-160) and g5nolock-full
-% (ef 320-1000), 90 clients, scan lock off.
-% 32 KB, table order (earlier pair): g5hp32k-pgvectorfast-tq4, 1 and 60 clients,
-% scan lock on, no rerank limit, scalar rerank (bench/profiles/hn-g5-32k).
+% 32 KB, table order and reordered: g5c-32k-to-nolock-rr100 and
+% g5c-32k-ro-nolock-rr100 (third c220g5 pair, 2026-12-03, bench/profiles/hn-g5c-32k),
+% 1 and 90 clients, scan lock off, rerank limit 100, as g5b-tq4-nolock-rr100.
+% With the lock on (g5c-32k-{to,ro}-lock-rr100, not shown): full load at
+% 0.90/0.95/0.99 36,202/25,741/10,491 (table order) and 38,772/27,947/11,384 (reordered).
 \begin{table}[t]
   \caption{Queries per second at equal recall@10}
   \label{tab:qps}
@@ -542,8 +575,8 @@ Table~\ref{tab:qps} gives throughput at three levels of recall.
     pgvectorfast, PiPNN    & 1,373 & 962   & 395 & 14,304 & 9,207  & 3,377  \\
     \quad + NTQ            & 1,828 & 1,358 & 626 & 39,564 & 25,941 & 9,813  \\
     \quad + NTQ, lock      & 1,839 & 1,342 & 619 & 34,043 & 23,599 & 9,495  \\
-    \quad + NTQ, 32 KB & 1,572 & 1,058 & 403 & 36,020 & 24,360 & 9,054 \\
-    \quad + NTQ, 32 KB, reord. & 1,915 & 1,387 & 650 & 45,110 & 30,150 & 11,991 \\
+    \quad + NTQ, 32 KB & 1,927 & 1,396 & 635 & 41,558 & 27,725 & 10,856 \\
+    \quad + NTQ, 32 KB, reord. & 1,959 & 1,430 & 658 & 45,627 & 30,601 & 11,913 \\
     Ginger                 & 2,512 & 1,555 & 593 & 71,578 & 43,973 & 15,768 \\
     \hline
   \end{tabular}
@@ -571,6 +604,51 @@ reduce the amount of memory a query needs to scan.
 \textbf{The vector representation.} NTQ makes pgvectorfast 1.4 times faster
 with one client and 2.8 times faster at full load, for the reasons given in
 Section~\ref{sec:analysis}.
+
+\textbf{Larger Database Block Sizes.} We also ran the NTQ variant with 32KB PostgreSQL
+block sizes.
+
+With 32~KB pages instead of 8~KB, the NTQ
+configuration gives 7\% higher QPS, at a
+recall of 0.95. Loading the table in the node order of Ginger's reordered graph
+adds another 10\%. With that graph reordering, a node's
+neighbors is more likely to be stored close to it.
+
+% Sources: Table II rows (+ NTQ; + NTQ, 32 KB; + NTQ, 32 KB, reord.). The 8 KB
+% and 32 KB runs are on two c220g5 pairs of the same hardware, with two builds
+% of the PiPNN graph (recall within 0.005); on one pair with one graph
+% (2026-11-25, hn-g5-32k) 32 KB pages gave +7-9% at 60 clients for ef >= 40 and
+% no change at one client. Pages and 2 MB regions per expansion: graph_layout.py
+% on the 32 KB graph, 46 NTQ elements per page (hn-g5c-32k server-steps
+% hng5c-32k-r1-order.log): 39.35 -> 34.62 pages, 37.95 -> 18.04 regions.
+
+To see where the gain from 32~KB pages comes from, we counted hardware events
+during the search at a beam size of 80 at full load. Per query, the search
+executes the same number of instructions on both page sizes, but on 32~KB
+pages it takes 9\% fewer cycles, misses the last-level cache 17\% less often,
+and spends 25\% fewer cycles walking page tables. In order to read a neighbor,
+pgvectorfast looks up the neighbor's page in Calico's translation array,
+which holds one 8-byte entry per index page. With 8~KB pages the 32~GB
+index has 4 million pages, and the translation array exceeds the size of the LLC.
+With 32~KB pages the translation array fits in the LLC cache and therefore has fewer LLC misses.
+Additionally, the translation array is mapped with 4~KB pages instead of 2~MB pages hugepages,
+so with 8~KB blocks (and the larger translation array) less of the array fits in the TLB compared
+to the 32~KB blocks (and the smaller translation array). This results in fewer TLB misses and fewer cycles walking page tables.
+
+% Sources: perf stat, system-wide, 20 s windows at ef 80, scan lock off, rerank
+% limit 100 (bench/cloudlab/perf_window.sh; per query = count / (QPS x window),
+% bench/cloudlab/llc_report.py). 32 KB: bench/profiles/hn-g5c-llc, 32k-c90-ef80
+% (third pair, 2026-12-03, 24,244 QPS): 2.28M instructions, 3.29M cycles, 2,318
+% LLC-load-misses, 637k dtlb_load_misses.walk_active cycles; 32k-c1-ef80: 633
+% LLC-load-misses. 8 KB: bench/profiles/hn-g5b-prof, tq4off-c90-ef80 (11-28
+% pair, other graph build, 22,267 QPS): 2.27M, 3.63M, 2,788, 851k. Index pages:
+% index_bytes of g5b-tq4-nolock-rr100 (31,681,396,736 B / 8 KB = 3,867,358) and
+% g5c-32k-to-nolock-rr100 (30,238,015,488 B / 32 KB = 922,791).
+% Translation arrays: /dev/shm extents mapped with madvise(MADV_NOHUGEPAGE)
+% (pgvectorfast_ntq/src/calico_pool.c), so 4 KB pages: 3,867,358 x 8 B / 4 KB = 7,553
+% pages; 922,791 x 8 B / 4 KB = 1,803. Skylake-SP STLB: 1,536 entries shared by
+% 4 KB and 2 MB pages. Page walks per query (walk_completed): 6,020 -> 5,344.
+% Which loads miss the TLB was not sampled.
 
 The three changes combined make PostgreSQL 8.6 times faster with one client
 and 7.4 times faster at full load. Ginger's lead falls from 9.8 to 1.14 times
@@ -710,25 +788,76 @@ Ginger builds its own index in 19 minutes.
   \label{fig:build}
 \end{figure}
 
+\subsection{Indexes Larger Than Memory}
+\label{sec:ooc}
+
+All of the measurements above keep the table and the index entirely in
+PostgreSQL's buffer pool. Ginger also requires its dataset to fit in memory.
+But the purpose of a buffer manager is to serve data that does not fit in
+memory. We therefore shrink the buffer pool (by setting \texttt{shared\_buffers}) below the size of the data, for
+the two 32~KB configurations. Their index occupies 30~GB and the table
+45.0~GB, and we set the buffer pool to 99, 95, 90, 75 and 50\% of the combined
+75~GB. We configured PostgreSQL to use the experimental setting \texttt{debug\_io\_direct},
+so that a page that misses the buffer pool is read from the
+server's SATA SSD and not from the kernel page cache. We use a beam size of 80, which gives
+a recall of 0.96 at every point.
+
+Figure~\ref{fig:ooc} shows the result. Throughput falls steeply as soon as a
+small part of the data is missing.
+
+Reordering the index matters much more for larger than memory data sizes than in memory data sizes.
+That is because it is very beneficial to avoid doing random reads when the data size is larger than memory
+because those random reads will cause I/O.
+
+At 99\%, the CPU utilization is not steady. For 4 to 10 seconds at a time,
+every core is busy in user mode while the SSD's reads fall to about 2,000 per
+second; these bursts take up 17 to 28\% of each measurement. At 95\% they are
+rare, and below it they disappear. We have not identified their cause. One
+candidate is the clock sweep that chooses a page to evict, which has to lower
+usage counts across a pool of 2.3 million pages that are nearly all in use.
+Whatever the cause, the 99\% points understate what the SSD alone would allow.
+
+% Sources: bench/profiles/hn-g5c-ooc (third c220g5 pair, 2026-12-04;
+% bench/cloudlab/hn_g5c_ooc.sh), labels g5c-oocp-{to,ro}-{all,x99,x95,x90,x75,x50}.
+% shared_buffers = fraction x (30,238,015,488 + 44,968,312,832 B); debug_io_direct=data,
+% io_method=sync; load pool bench/data/hackernews_minilm_384_loadpool_1000000.npy
+% (make_query_pool.py). Peak QPS (clients) table order / reordered:
+% 100% 23,669 (64) / 25,084 (64); 99% 7,870 (128) / 12,423 (256);
+% 95% 4,340 (128) / 5,775 (64); 90% 2,931 (64) / 3,775 (256);
+% 75% 1,211 (64) / 1,569 (128); 50% 324 (64) / 439 (64).
+% Per-read latency at 64/256 clients: /proc/diskstats ms reading / reads (to 4.1-5.0 / 16-19 ms,
+% ro 3.2-4.3 / 12-17 ms). Reads per query at the peaks (pg_stat_io, io.reads_per_q): to 1.46/3.01/4.68/11.27/39.44,
+% ro 0.99/2.55/3.97/9.10/33.18. SSD reads/s and %util in each timed window from
+% /proc/diskstats (server-disk.txt); CPU from /proc/stat (server-cpu.txt,
+% cpu_all.md). Residency from pg_buffercache after each window (io.index_resident,
+% io.heap_resident). The first sizing, 0.99 x index alone (label g5c-oocp-to-f99),
+% left 86% of the index in the pool and peaked at 130 QPS; not shown.
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig9.pdf}
+  \caption{Throughput against the fraction of the index and table that fits in
+    the buffer pool, for the two 32~KB configurations at a beam search size of
+    80 (recall@10 of 0.9645). Each point is the highest throughput over 1 to
+    256 clients. The fractions are evenly spaced, not to scale.}
+  \label{fig:ooc}
+\end{figure}
+
 \section{Future Work}
 \label{sec:future}
 
 \subsection{Indexes Larger Than Memory}
 
-All of our measurements keep the table and the index entirely in PostgreSQL's
-buffer pool. This is the setting in which an in-memory library such as Ginger
-can be compared directly, because Ginger requires the dataset to fit in memory.
-But the purpose of a buffer manager is to enable datasets that do not fit in memory.
-
-There are several interesting questions to study in this context.
-The first question is how quickly does throughput drop as the buffer
-pool shrinks relative to the index. Intuitively, if 99\% of the index fits in memory, throughput should not drop that much.
-Since graph traversal generates a random access pattern, throughput may drop precipitously; however, there may be ways
-to mitigate this issue.  For example, Ginger's graph
-construction supports graph reordering such that well connected neighbors get contiguous node IDs.
-This could be applied to improve the locality of page access in a navigation graph.  Additionally,
- aggressive TurboQuant quantization reduces the size of the index and therefore should allow a larger fraction of the
- index to fit in memory.
+Section~\ref{sec:ooc} shows that throughput falls steeply once the data no
+longer fits in the buffer pool, and that it is then limited by the SSD. There
+are several ways to reduce that loss. A beam search knows which pages it will
+visit next before it reads them, but pgvectorfast's search reads one page at
+a time and waits for it, so a query never overlaps its own reads. Issuing them
+together, for example through PostgreSQL's asynchronous I/O, would shorten
+each query's wait. Smaller pages, or a layout that places nodes a search
+visits together on the same page, would make each read return more of what
+the search needs; reordering is a first step in that direction. More
+aggressive quantization would shrink the index, so that a larger fraction of
+it fits in memory. Finally, the CPU bursts at 99\% need to be explained.
 
 \subsection{Different Page Layouts}
 
